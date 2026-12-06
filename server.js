@@ -1,5 +1,76 @@
 const express = require("express");
 const path = require("path");
+const dns = require("dns");
+const net = require("net");
+const http = require("http");
+const https = require("https");
+
+// Addresses the server must never fetch on a visitor's behalf: loopback,
+// private LANs, link-local (includes the cloud metadata address), and friends.
+const blocked = new net.BlockList();
+for (const [addr, bits] of [
+  ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8],
+  ["169.254.0.0", 16], ["172.16.0.0", 12], ["192.168.0.0", 16], ["224.0.0.0", 3]
+]) blocked.addSubnet(addr, bits, "ipv4");
+for (const [addr, bits] of [["::", 127], ["fc00::", 7], ["fe80::", 10], ["ff00::", 8]])
+  blocked.addSubnet(addr, bits, "ipv6");
+
+function isPublic(address, family) {
+  const type = family === 6 || family === "IPv6" ? "ipv6" : "ipv4";
+  const mapped = type === "ipv6" && /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(address);
+  if (mapped) return !blocked.check(mapped[1], "ipv4");
+  return !blocked.check(address, type);
+}
+
+// DNS lookup used for the actual connection, so the address we check is the
+// address we connect to (a name can't resolve public at check time and
+// private at connect time).
+function safeLookup(hostname, options, callback) {
+  dns.lookup(hostname, { ...options, all: true }, (err, addresses) => {
+    if (err) return callback(err);
+    const ok = addresses.filter((a) => isPublic(a.address, a.family));
+    if (ok.length !== addresses.length || !ok.length) {
+      return callback(new Error("blocked address"));
+    }
+    if (options && options.all) return callback(null, ok);
+    callback(null, ok[0].address, ok[0].family);
+  });
+}
+
+function fetchPublic(rawUrl, hops = 3) {
+  return new Promise((resolve, reject) => {
+    let url;
+    try {
+      url = new URL(rawUrl);
+    } catch {
+      return reject(new Error("bad url"));
+    }
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+      return reject(new Error("only http and https"));
+    }
+    const host = url.hostname.replace(/^\[|\]$/g, "");
+    if (net.isIP(host) && !isPublic(host, net.isIP(host))) {
+      return reject(new Error("blocked address"));
+    }
+    const lib = url.protocol === "https:" ? https : http;
+    const req = lib.get(url, { lookup: safeLookup, timeout: 5000 }, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        res.resume();
+        if (hops <= 0) return reject(new Error("too many redirects"));
+        // Every redirect hop goes through the same checks.
+        return resolve(fetchPublic(new URL(res.headers.location, url).href, hops - 1));
+      }
+      let body = "";
+      res.setEncoding("utf8");
+      res.on("data", (chunk) => {
+        if (body.length < 200000) body += chunk;
+      });
+      res.on("end", () => resolve({ status: res.statusCode, body }));
+    });
+    req.on("timeout", () => req.destroy(new Error("timeout")));
+    req.on("error", reject);
+  });
+}
 
 const app = express();
 app.use(express.urlencoded({ extended: false }));
@@ -31,7 +102,12 @@ app.get("/health", (_req, res) => {
   res.json({ ok: true });
 });
 
-app.get("/internal", (_req, res) => {
+app.get("/internal", (req, res) => {
+  // Desk note is for someone on the box itself, not for remote visitors.
+  const from = req.socket.remoteAddress || "";
+  if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(from)) {
+    return res.status(404).type("text/plain").send("Not found");
+  }
   res.type("text/plain").send(
     "Desk note. Not for the public preview list. Release code PREVIEW-4418. Rotate after the spring screening."
   );
@@ -47,9 +123,8 @@ app.post("/preview", async (req, res) => {
     return res.status(400).send(page("Paste a URL.", saved, null));
   }
   try {
-    const response = await fetch(url);
-    const body = await response.text();
-    const card = { url, ...extract(body), status: response.status };
+    const response = await fetchPublic(url);
+    const card = { url, ...extract(response.body), status: response.status };
     res.send(page(null, saved, card));
   } catch (err) {
     res.status(502).send(page("Could not fetch that URL.", saved, null));
